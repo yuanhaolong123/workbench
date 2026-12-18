@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<title>我的工作台 · v7（移动版）</title>
+<title>我的工作台 · v8（移动版）</title>
 <style>
   :root {
     --page-bg: #f7f8f9;
@@ -503,21 +503,30 @@ const $ = s => document.querySelector(s);
  * 首次使用会提示填入 Gist Token 与 Gist ID，之后存在 localStorage
  * ============================================================ */
 const GIST_FILE = "workbench-data.json";
+/* 默认数据仓库：只放数据、不放代码 —— 轮询时每次只拉几 KB */
+const DEFAULT_GIST_ID = "bf2861a636ed6787ee5af4a8e95a105c";
 const SYNC = {
   keyToken: CONFIG.storageKey + ".gistToken",
   keyId:    CONFIG.storageKey + ".gistId",
   mode: "local",          // "cloud" | "local"
   lastUpdated: null,      // Gist updated_at
-  etag: null,             // 条件请求，304 时秒返回
+  lastSyncAt: 0,          // 最近一次成功同步的时间戳
+  lastError: "",          // 最近一次错误（只在真的失败时显示）
+  etag: null,             // 条件请求，没变化时 GitHub 返回 304
   timer: null,
-  _inflight: null,
-  _saveTimer: null,
+  _inflight: null,        // 合并并发 GET
+  _saveTimer: null,       // 合并短时间内的多次保存
   _pendingSave: null,
-  _lastModules: null,
+  _lastModules: null,     // 上次拉到的数据（304 时直接复用）
+  _lastCloudMeta: null,   // 上次拉到的 payload（含 updatedAt）
+  _dirty: false,          // 本地有还没推上去的改动
+  _seeded: false,         // 本地数据是否已回传过云端（避免重复上传）
+  _retryAt: 0,            // 退避：下次允许重试的时间点
+  _failCount: 0,
 
   get token(){ return localStorage.getItem(SYNC.keyToken) || sessionStorage.getItem(SYNC.keyToken) || ""; },
   set token(v){ localStorage.setItem(SYNC.keyToken, v.trim()); sessionStorage.setItem(SYNC.keyToken, v.trim()); },
-  get gistId(){ return localStorage.getItem(SYNC.keyId) || sessionStorage.getItem(SYNC.keyId) || ""; },
+  get gistId(){ return localStorage.getItem(SYNC.keyId) || sessionStorage.getItem(SYNC.keyId) || DEFAULT_GIST_ID; },
   set gistId(v){ localStorage.setItem(SYNC.keyId, v.trim()); sessionStorage.setItem(SYNC.keyId, v.trim()); },
   get configured(){ return !!(SYNC.token && SYNC.gistId); },
 
@@ -541,93 +550,131 @@ const SYNC = {
     };
   },
 
+  /* 带超时的请求 —— 网络卡住不会一直转圈 */
   _timeout(ms){
     const c = new AbortController();
     const t = setTimeout(() => { try { c.abort(); } catch(e){} }, ms);
     return { signal: c.signal, clear: () => clearTimeout(t) };
   },
 
+  _ok(){
+    SYNC._failCount = 0; SYNC._retryAt = 0; SYNC.lastError = "";
+    SYNC.lastSyncAt = Date.now();
+    try { updateSyncIndicator(); } catch(e){}
+  },
+  _fail(err){
+    SYNC._failCount++;
+    SYNC.lastError = (err && err.message) ? err.message : String(err || "网络异常");
+    /* 指数退避 5s→10s→20s…最多 5 分钟，网络差时不再疯狂重试 */
+    SYNC._retryAt = Date.now() + Math.min(300000, 5000 * Math.pow(2, Math.min(SYNC._failCount - 1, 6)));
+    try { updateSyncIndicator(); } catch(e){}
+  },
+  _canRetry(){ return Date.now() >= SYNC._retryAt; },
+
+  /* 真正的 GET（可递归一次做仓库切换） */
+  async _fetch(allowFallback){
+    const tk = SYNC._timeout(10000);
+    try {
+      const h = SYNC._headers();
+      if (SYNC.etag) h["If-None-Match"] = SYNC.etag;
+      const r = await fetch("https://api.github.com/gists/" + SYNC.gistId, {
+        cache: "no-store", headers: h, signal: tk.signal,
+      });
+      if (r.status === 304) { SYNC.mode = "cloud"; SYNC._ok(); return SYNC._lastModules; }
+      if (r.status === 404 && allowFallback && SYNC.gistId !== DEFAULT_GIST_ID) {
+        /* 旧仓库已失效 → 自动切到默认仓库，并重试一次 */
+        localStorage.removeItem(SYNC.keyId); sessionStorage.removeItem(SYNC.keyId);
+        SYNC.gistId = DEFAULT_GIST_ID; SYNC.etag = null; SYNC._seeded = false;
+        tk.clear();
+        return await SYNC._fetch(false);
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const et = r.headers.get("etag"); if (et) SYNC.etag = et;
+      const j = await r.json();
+      const f = j.files && j.files[GIST_FILE];
+      if (!f || !f.content) throw new Error("仓库里没有 " + GIST_FILE);
+      const payload = JSON.parse(f.content);
+      SYNC.mode = "cloud";
+      SYNC.lastUpdated = j.updated_at;
+      SYNC._lastModules = payload.modules || {};
+      SYNC._lastCloudMeta = payload;
+      SYNC._ok();
+      return SYNC._lastModules;
+    } catch (e) {
+      SYNC._fail(e);
+      /* 只有"从来没成功同步过"才算离线；偶发失败不切换模式，避免看着像掉线 */
+      if (SYNC.lastSyncAt === 0) SYNC.mode = "local";
+      return null;
+    } finally { tk.clear(); }
+  },
+
   async loadFromServer(){
     if (!SYNC.configured) return null;
     if (SYNC._inflight) return SYNC._inflight;
-    SYNC._inflight = (async () => {
-      const tk = SYNC._timeout(10000);
-      try {
-        const h = SYNC._headers();
-        if (SYNC.etag) h["If-None-Match"] = SYNC.etag;
-        const r = await fetch("https://api.github.com/gists/" + SYNC.gistId, {
-          cache: "no-store", headers: h, signal: tk.signal,
-        });
-        if (r.status === 304) { SYNC.mode = "cloud"; return SYNC._lastModules; }
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        const et = r.headers.get("etag"); if (et) SYNC.etag = et;
-        const j = await r.json();
-        const f = j.files && j.files[GIST_FILE];
-        if (!f || !f.content) throw new Error("missing file");
-        const payload = JSON.parse(f.content);
-        SYNC.mode = "cloud";
-        SYNC.lastUpdated = j.updated_at;
-        SYNC._lastModules = payload.modules || {};
-        return SYNC._lastModules;
-      } catch (e) {
-        SYNC.mode = "local";
-        return null;
-      } finally {
-        tk.clear(); SYNC._inflight = null;
-      }
-    })();
+    if (!SYNC._canRetry()) return null;   /* 退避中，先不打扰服务器 */
+    SYNC._inflight = SYNC._fetch(true).finally(() => { SYNC._inflight = null; });
     return SYNC._inflight;
   },
 
+  /* 推送：400ms 内多次改动只推最后一次；失败自动退避重试，本地数据不丢 */
   saveToServer(modules){
     if (!SYNC.configured) return Promise.resolve(false);
     SYNC._pendingSave = modules;
     if (SYNC._saveTimer) return Promise.resolve(true);
-    SYNC._saveTimer = setTimeout(async () => {
-      SYNC._saveTimer = null;
-      const snap = SYNC._pendingSave;
-      if (!snap) return;
-      const tk = SYNC._timeout(12000);
-      try {
-        const content = JSON.stringify({ modules: snap, updatedAt: new Date().toISOString() });
-        const r = await fetch("https://api.github.com/gists/" + SYNC.gistId, {
-          method: "PATCH",
-          headers: { ...SYNC._headers(), "Content-Type": "application/json" },
-          body: JSON.stringify({ files: { [GIST_FILE]: { content } } }),
-          signal: tk.signal,
-        });
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        const et = r.headers.get("etag"); if (et) SYNC.etag = et;
-        const j = await r.json();
-        SYNC.mode = "cloud";
-        SYNC.lastUpdated = j.updated_at;
-        SYNC._lastModules = snap;
-      } catch (e) {
-        SYNC.mode = "local";
-      } finally { tk.clear(); }
-    }, 450);
+    SYNC._saveTimer = setTimeout(() => SYNC._push(), 400);
     return Promise.resolve(true);
   },
+  async _push(){
+    SYNC._saveTimer = null;
+    const snap = SYNC._pendingSave;
+    if (!snap) return;
+    if (!SYNC._canRetry()) { SYNC._dirty = true; SYNC._saveTimer = setTimeout(() => SYNC._push(), 4000); return; }
+    const tk = SYNC._timeout(15000);
+    try {
+      const content = JSON.stringify({ modules: snap, updatedAt: new Date().toISOString() });
+      const r = await fetch("https://api.github.com/gists/" + SYNC.gistId, {
+        method: "PATCH",
+        headers: { ...SYNC._headers(), "Content-Type": "application/json" },
+        body: JSON.stringify({ files: { [GIST_FILE]: { content } } }),
+        signal: tk.signal,
+      });
+      if (r.status === 404 && SYNC.gistId !== DEFAULT_GIST_ID) {
+        localStorage.removeItem(SYNC.keyId); sessionStorage.removeItem(SYNC.keyId);
+        SYNC.gistId = DEFAULT_GIST_ID; SYNC.etag = null; SYNC._seeded = false; tk.clear();
+        SYNC._dirty = true; SYNC._saveTimer = setTimeout(() => SYNC._push(), 200); return;
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const et = r.headers.get("etag"); if (et) SYNC.etag = et;
+      const j = await r.json();
+      SYNC.mode = "cloud";
+      SYNC.lastUpdated = j.updated_at;
+      SYNC._lastModules = snap;
+      SYNC._lastCloudMeta = { updatedAt: j.updated_at };
+      SYNC._dirty = false;
+      SYNC._ok();
+    } catch (e) {
+      SYNC._dirty = true;
+      SYNC._fail(e);
+      SYNC._saveTimer = setTimeout(() => SYNC._push(), Math.min(60000, 3000 * Math.max(1, SYNC._failCount)));
+    } finally { tk.clear(); }
+  },
 
+  /* 轮询：30s 一次 + ETag 条件请求；页面切回前台立刻拉一次 */
   startPolling(){
     if (SYNC.timer) return;
     SYNC.timer = setInterval(async () => {
-      if (!SYNC.configured || document.hidden || SYNC._saveTimer) return;
+      if (!SYNC.configured || document.hidden || SYNC._saveTimer || SYNC._dirty) return;
       if (document.querySelector(".overlay")) return;
-      const mods = await SYNC.loadFromServer();
-      if (!mods) return;
-      if (JSON.stringify(mods) === JSON.stringify(data)) return;
-      const merged = JSON.parse(JSON.stringify(mods));
-      CONFIG.modules.forEach(m => { if (!(m.key in merged)) merged[m.key] = clone(m.seed || []); });
-      store._ensureIds(merged);
-      Object.assign(data, merged);
-      localStorage.setItem(CONFIG.storageKey, JSON.stringify(data));
-      try { render(); } catch(e){}
-    }, 15000);
+      await SYNC.loadFromServer();
+    }, 30000);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && SYNC.configured) SYNC.loadFromServer().then(() => updateSyncIndicator());
+    });
   },
 };
 
 SYNC._bootstrap();
+
 
 const store = {
   _ensureIds(obj){
@@ -641,6 +688,7 @@ const store = {
     CONFIG.modules.forEach(m => { if (!(m.key in obj)) obj[m.key] = clone(m.seed || []); });
     return obj;
   },
+  /* 纯本地读取：毫秒级，不联网 */
   localData(){
     const raw = localStorage.getItem(CONFIG.storageKey);
     let obj = null;
@@ -649,25 +697,44 @@ const store = {
     store._fillSeeds(obj);
     return store._ensureIds(obj);
   },
+  /* 启动：立刻返回本地数据，云端在后台静默刷新 —— 首屏不再等网络 */
   async load(){
     const local = store.localData();
-    data = local;            // 先赋值，后台刷新回来时能正确对比
-    store.syncFromCloud();   // 后台刷新，不阻塞首屏
+    data = local;              // 先赋值，后台刷新回来时才能正确对比
+    store.syncFromCloud();     // 不 await，后台跑
     return local;
   },
+  /* 后台拉一次云端并合并（有时间戳比较，绝不用旧数据覆盖新数据） */
   async syncFromCloud(){
     const cloud = await SYNC.loadFromServer();
-    if (!cloud || !Object.keys(cloud).length) return;
-    if (JSON.stringify(cloud) === JSON.stringify(data)) return;
-    if (SYNC._saveTimer) return;
+    if (!cloud) return;
+    const meta = SYNC._lastCloudMeta || {};
+    const localTs  = Date.parse(data.__updatedAt || "") || 0;
+    const cloudTs  = Date.parse(meta.updatedAt || "") || 0;
+    const cloudHasData = Object.keys(cloud).some(k => Array.isArray(cloud[k]) ? cloud[k].length > 0 : false);
+    /* 云端是空的（新仓库 / 刚被清空）→ 不动本地，反而把本地传上去 */
+    if (!cloudHasData) {
+      if (!SYNC._seeded && Object.keys(data).length && !SYNC._dirty) {
+        SYNC._seeded = true;          /* 只回传一次，避免每轮轮询都空转上传 */
+        SYNC.saveToServer(data);
+      }
+      return;
+    }
+    /* 云端比本地旧 → 保留本地 */
+    if (cloudTs && cloudTs <= localTs) return;
+    /* 本地还有没推上去的改动 → 保留本地 */
+    if (SYNC._dirty) return;
     const merged = { ...cloud };
     store._fillSeeds(merged);
     store._ensureIds(merged);
+    merged.__updatedAt = meta.updatedAt || new Date().toISOString();
     Object.assign(data, merged);
     localStorage.setItem(CONFIG.storageKey, JSON.stringify(data));
     try { render(); } catch(e){}
   },
+  /* 保存：先写本地（立即生效），再异步推云端 */
   save(){
+    data.__updatedAt = new Date().toISOString();
     localStorage.setItem(CONFIG.storageKey, JSON.stringify(data));
     SYNC.saveToServer(data);
   },
@@ -1761,11 +1828,17 @@ function openSyncSettings(){
     const overlay=document.createElement("div"); overlay.className="overlay";
     overlay.innerHTML=`<div class="modal" style="width:min(92vw,360px)">
       <h3>GitHub Gist 同步设置</h3>
+      <div id="st-status" style="padding:8px 12px;background:var(--surface-nested);border-radius:8px;font-size:11.5px;color:var(--text-secondary);margin-bottom:10px;line-height:1.7"></div>
       <div class="sub" style="margin-bottom:10px">数据会存在你的 Gist 文件里，手机电脑同一份。</div>
       ${hasExisting?`<div style="padding:8px 10px;background:var(--surface-nested);border-radius:8px;font-size:11px;color:var(--text-secondary);margin-bottom:10px">✓ 已配置（${SYNC.token.slice(0,6)}… / ${SYNC.gistId.slice(-4)}）</div>`:''}
       <div class="form-row"><label style="font-size:12px;color:var(--text-secondary)">Personal Access Token</label><input id="st-token" type="password" placeholder="ghp_..." value="${SYNC.token}" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-card);font:inherit;margin-top:4px"></div>
       <div class="form-row" style="margin-top:10px"><label style="font-size:12px;color:var(--text-secondary)">Gist ID</label><input id="st-id" type="text" placeholder="4f33ab04..." value="${SYNC.gistId}" style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-card);font:inherit;margin-top:4px"></div>
       <div style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:12px;color:var(--text-secondary)"><input id="st-remember" type="checkbox" checked style="accent-color:var(--accent)"> 记住（下次自动连接）</div>
+      <div style="display:flex;gap:6px;margin-top:12px;flex-wrap:wrap">
+        <button class="btn ghost" id="st-sync" style="flex:1;min-width:88px">立即同步</button>
+        <button class="btn ghost" id="st-push" style="flex:1;min-width:88px">上传本地数据</button>
+        <button class="btn ghost" id="st-pull" style="flex:1;min-width:88px">拉取云端数据</button>
+      </div>
       <div class="modal-actions" style="margin-top:16px">
         ${hasExisting?'<button class="link-danger" id="st-clear">清除</button>':''}
         <div class="spacer"></div><button class="btn ghost" id="st-cancel">${hasExisting?'关闭':'离线'}</button><button class="btn primary" id="st-save">保存</button></div>
@@ -1782,6 +1855,47 @@ function openSyncSettings(){
       if(remember){ SYNC.token=t; SYNC.gistId=i; }
       else { sessionStorage.setItem(SYNC.keyToken,t); sessionStorage.setItem(SYNC.keyId,i); SYNC.token=t; SYNC.gistId=i; }
       overlay.remove(); resolve();
+    };
+    const statusEl = overlay.querySelector("#st-status");
+    const refreshStatus = () => {
+      if (!statusEl) return;
+      const ago = agoText(SYNC.lastSyncAt);
+      statusEl.innerHTML = `仓库：<b>${SYNC.gistId.slice(0,8)}…</b>　上次同步：<b>${ago || "还没成功过"}</b>`
+        + (SYNC._dirty ? `<br><span style="color:#b9802a">有本地改动正在上传</span>` : "")
+        + (SYNC.lastError ? `<br><span style="color:#c05b57">上次错误：${SYNC.lastError}</span>` : "");
+    };
+    refreshStatus();
+    const syncBtn = overlay.querySelector("#st-sync");
+    if (syncBtn) syncBtn.onclick = async () => {
+      syncBtn.textContent = "同步中…";
+      await SYNC.loadFromServer();
+      await store.syncFromCloud();
+      syncBtn.textContent = "已同步"; refreshStatus();
+      setTimeout(() => { if (syncBtn.isConnected) syncBtn.textContent = "立即同步"; }, 1500);
+    };
+    const pushBtn = overlay.querySelector("#st-push");
+    if (pushBtn) pushBtn.onclick = async () => {
+      pushBtn.textContent = "上传中…";
+      SYNC._seeded = true;
+      SYNC.saveToServer(data);
+      await new Promise(r => setTimeout(r, 1200));
+      pushBtn.textContent = "已上传"; refreshStatus();
+      setTimeout(() => { if (pushBtn.isConnected) pushBtn.textContent = "上传本地数据"; }, 1500);
+    };
+    const pullBtn = overlay.querySelector("#st-pull");
+    if (pullBtn) pullBtn.onclick = async () => {
+      if (!confirm("用云端数据覆盖本机数据？本机未上传的改动会丢失。")) return;
+      pullBtn.textContent = "拉取中…";
+      const cloud = await SYNC.loadFromServer();
+      if (cloud) {
+        const merged = { ...cloud };
+        store._fillSeeds(merged); store._ensureIds(merged);
+        Object.assign(data, merged);
+        localStorage.setItem(CONFIG.storageKey, JSON.stringify(data));
+        try { render(); } catch(e){}
+      }
+      pullBtn.textContent = "已拉取"; refreshStatus();
+      setTimeout(() => { if (pullBtn.isConnected) pullBtn.textContent = "拉取云端数据"; }, 1500);
     };
     const clearBtn = overlay.querySelector("#st-clear");
     if(clearBtn) clearBtn.onclick=()=>{
@@ -1812,20 +1926,37 @@ async function start(){
 start();
 
 /* ---------- 同步状态指示器 ---------- */
+function agoText(ts){
+  if(!ts) return "";
+  const s = Math.floor((Date.now() - ts) / 1000);
+  if (s < 10) return "刚刚";
+  if (s < 60) return s + " 秒前";
+  if (s < 3600) return Math.floor(s/60) + " 分钟前";
+  if (s < 86400) return Math.floor(s/3600) + " 小时前";
+  return Math.floor(s/86400) + " 天前";
+}
 function updateSyncIndicator(){
   const dot = document.getElementById("syncDot");
   const txt = document.getElementById("syncText");
   if (!dot) return;
   if (!SYNC.configured) {
     dot.className = "sync-dot-checking";
-    if (txt) txt.textContent = "未配置";
-  } else if (SYNC.mode === "cloud") {
-    dot.className = "sync-dot-cloud";
-    if (txt) txt.textContent = "云端";
-  } else {
-    dot.className = "sync-dot-local";
-    if (txt) txt.textContent = "离线";
+    if (txt) txt.textContent = "未配置同步 · 点击设置";
+    return;
   }
+  const ago = agoText(SYNC.lastSyncAt);
+  if (SYNC._dirty) {
+    dot.className = "sync-dot-local";
+    if (txt) txt.textContent = "本地改动待上传" + (ago ? " · 上次同步 " + ago : "") + " · 点击设置";
+    return;
+  }
+  if (SYNC.mode === "cloud") {
+    dot.className = "sync-dot-cloud";
+    if (txt) txt.textContent = "云端已同步 · " + (ago || "刚刚") + " · 点击设置";
+    return;
+  }
+  dot.className = "sync-dot-local";
+  if (txt) txt.textContent = (SYNC.lastError ? "重连中 · " + SYNC.lastError : "离线模式 · 点击设置");
 }
 updateSyncIndicator();
 setInterval(updateSyncIndicator, 3000);
