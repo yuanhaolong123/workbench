@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-<title>我的工作台 · v8（移动版）</title>
+<title>我的工作台 · v9（移动版）</title>
 <style>
   :root {
     --page-bg: #f7f8f9;
@@ -377,6 +377,12 @@
   .m-day-item.finance.expense { border-left:3px solid var(--danger); }
   .m-day-item.finance.income { border-left:3px solid var(--module-1); }
   .m-day-empty { text-align:center; padding:20px 0; color:var(--text-tertiary); font-size:13px; }
+  .tk-pending { margin-top:12px; padding-top:10px; border-top:1px dashed var(--border); }
+  .tk-pending-h { display:flex; align-items:center; gap:6px; font-size:11.5px; font-weight:700; color:var(--text-secondary); margin-bottom:4px; }
+  .tk-pending-h .tk-pending-n { margin-left:auto; font-size:11px; font-weight:600; background:var(--surface-nested); border-radius:999px; padding:1px 8px; color:var(--text-secondary); }
+  .tk-pending-more { font-size:11px; color:var(--text-tertiary); padding:6px 0 0 26px; }
+  .tk-due { margin-left:auto; font-size:11px; font-weight:600; cursor:pointer; white-space:nowrap; flex:0 0 auto; }
+  .tk-due:hover { text-decoration:underline; }
 </style>
 <!-- workbench v5 · 2026-10-30 14:57 · streak修复/todo日期切换/DDL排序/btn-add覆盖修复 -->
 </head>
@@ -415,7 +421,9 @@
 
 <script>
 /* CONFIG — 与桌面版 modules 完全一致 */
-function isoToday(){ return new Date().toISOString().slice(0,10); }
+/* 本地日期 YYYY-MM-DD —— 不能用 toISOString()，那是 UTC，国内早上 8 点前会差一天 */
+function ymd(d){ const n=d||new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}-${String(n.getDate()).padStart(2,'0')}`; }
+function isoToday(){ return ymd(new Date()); }
 const CONFIG = {
   storageKey: "workbench-mobile-v2",
   owner: "我的工作台",
@@ -453,8 +461,8 @@ const CONFIG = {
              {id:generateId(), title:"地铁", type:"expense", amount:6, category:"交通", date:isoToday()},
              {id:generateId(), title:"工资", type:"income", amount:18000, category:"工资", date:isoToday()} ] },
     { key:"ddl", name:"DDL 提醒", icon:"calendar", tint:"#fbf0e4", color:"var(--module-3)", type:"ddl", desc:"截止日期 · 剩余天数 · 月历热力图",
-      seed:[ {id:generateId(), title:"周报提交", dueDate: new Date(Date.now()+3*86400000).toISOString().slice(0,10), priority:"high"},
-             {id:generateId(), title:"项目里程碑", dueDate: new Date(Date.now()+12*86400000).toISOString().slice(0,10), priority:"mid"} ] },
+      seed:[ {id:generateId(), title:"周报提交", dueDate: ymd(new Date(Date.now()+3*86400000)), priority:"high"},
+             {id:generateId(), title:"项目里程碑", dueDate: ymd(new Date(Date.now()+12*86400000)), priority:"mid"} ] },
     { key:"pomo", name:"番茄闹钟", icon:"flame", tint:"#fbf0e4", color:"var(--module-3)", type:"pomo", desc:"25/5 倒计时 · 到点提示音",
       pomoMinutes: 25, breakMinutes: 5,
       seed:[] },
@@ -727,7 +735,7 @@ const store = {
     const merged = { ...cloud };
     store._fillSeeds(merged);
     store._ensureIds(merged);
-    merged.__updatedAt = meta.updatedAt || new Date().toISOString();
+    merged.__updatedAt = meta.updatedAt || data.__updatedAt || new Date().toISOString();
     Object.assign(data, merged);
     localStorage.setItem(CONFIG.storageKey, JSON.stringify(data));
     try { render(); } catch(e){}
@@ -745,6 +753,7 @@ let data;
 let view = "home";
 let pomo = { running:false, remain:25*60, total:25*60, phase:"focus" };
 let clockTimer = null;
+let _audioCtx = null;   /* 复用的提示音 AudioContext */
 function persist(){ store.save(); render(); }
 function pad2(n){ return String(n).padStart(2,"0"); }
 function dateStr(){ const n=new Date(); const wd="日一二三四五六"[n.getDay()]; return `${n.getFullYear()}年${n.getMonth()+1}月${n.getDate()}日 周${wd}`; }
@@ -755,7 +764,7 @@ function daysLeft(isoDate){
 function isoMonthKey(){ const n=new Date(); return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}`; }
 function weekDates(){
   const n=new Date(); const dow=(n.getDay()+6)%7; const mon=new Date(n); mon.setDate(n.getDate()-dow);
-  const arr=[]; for(let i=0;i<7;i++){ const d=new Date(mon); d.setDate(mon.getDate()+i); arr.push(d.toISOString().slice(0,10)); }
+  const arr=[]; for(let i=0;i<7;i++){ const d=new Date(mon); d.setDate(mon.getDate()+i); arr.push(ymd(d)); }
   return arr;
 }
 /* 连续天数：今天没打卡就从昨天往回数，只要历史有连续就显示 */
@@ -763,9 +772,9 @@ function streak(log){
   if(!log) return 0;
   let n = 0;
   const d = new Date(); d.setHours(0,0,0,0);
-  if(!log[d.toISOString().slice(0,10)]) d.setDate(d.getDate()-1);
+  if(!log[ymd(d)]) d.setDate(d.getDate()-1);
   for(;;){
-    const k = d.toISOString().slice(0,10);
+    const k = ymd(d);
     if(log[k]){ n++; d.setDate(d.getDate()-1); } else break;
   }
   return n;
@@ -790,18 +799,25 @@ function pomoUpdate(){
 }
 function playChime(){
   try {
-    const ctx = new (window.AudioContext||window.webkitAudioContext)();
-    [440,523.25,659.25].forEach((f,i)=>{
-      const osc = ctx.createOscillator(); const g = ctx.createGain();
-      osc.frequency.value=f; osc.type='sine';
-      g.gain.setValueAtTime(0, ctx.currentTime+i*0.35);
-      g.gain.linearRampToValueAtTime(0.25, ctx.currentTime+i*0.35+0.02);
-      g.gain.linearRampToValueAtTime(0, ctx.currentTime+i*0.35+0.22);
-      osc.connect(g).connect(ctx.destination);
-      osc.start(ctx.currentTime+i*0.35); osc.stop(ctx.currentTime+i*0.35+0.25);
-    });
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (AC) {
+      if (!_audioCtx) _audioCtx = new AC();
+      if (_audioCtx.state === "suspended" && _audioCtx.resume) _audioCtx.resume();
+      const ctx = _audioCtx;
+      [440,523.25,659.25].forEach((f,i)=>{
+        const osc = ctx.createOscillator(); const g = ctx.createGain();
+        osc.frequency.value=f; osc.type='sine';
+        g.gain.setValueAtTime(0, ctx.currentTime+i*0.35);
+        g.gain.linearRampToValueAtTime(0.25, ctx.currentTime+i*0.35+0.02);
+        g.gain.linearRampToValueAtTime(0, ctx.currentTime+i*0.35+0.22);
+        osc.connect(g).connect(ctx.destination);
+        osc.start(ctx.currentTime+i*0.35); osc.stop(ctx.currentTime+i*0.35+0.25);
+      });
+    }
   } catch(e){}
+  try { if (navigator.vibrate) navigator.vibrate([200,100,200]); } catch(e){}
 }
+
 function completePomo(){
   pomo.running = false;
   ensurePomoPersist();
@@ -910,9 +926,22 @@ function buildTodoMini(){
   const pct = todays.length?Math.round(doneToday/todays.length*100):0;
   const stat = `<div style="display:flex;align-items:center;gap:12px;padding:10px 14px;border-bottom:1px solid var(--border);font-size:12px;color:var(--text-secondary)">
       <span>今日完成 <b style="color:var(--module-1);font-size:14px">${doneToday}</b></span>
-      <span>剩余 <b style="color:var(--module-3);font-size:14px">${remain}</b></span>
+      <span>今日剩余 <b style="color:var(--module-3);font-size:14px">${remain}</b></span>
       <span style="flex:1"></span><span>${pct}%</span></div>`;
-  const more = past ? `<div style="font-size:12px;color:var(--text-tertiary);padding:8px 14px">另有 ${past} 条往日未完成 · <a style="color:var(--accent);cursor:pointer" data-open="todo">去处理</a></div>` : '';
+  /* 尚未完成（全部日期） */
+  const pending = pendingTodos();
+  const pendRows = pending.slice(0,10).map(x=>{
+    const b = dueBadge(x.dueDate);
+    return `<div style="display:flex;align-items:flex-start;gap:8px;padding:9px 0;border-top:1px solid var(--border)">
+      <div class="chk js-chk" data-id="${x.id}" style="margin-top:2px">${chk}</div>
+      <div style="flex:1;min-width:0" data-edit="${x.id}"><div class="rname">${esc(x.title)}</div></div>
+      <span class="tk-due" data-goto-date="${x.dueDate||""}" style="color:${b.color}">${b.txt}</span></div>`;
+  }).join("");
+  const more = pending.length ? `<div style="padding:10px 14px 12px;border-top:1px solid var(--border)">
+      <div class="tk-pending-h">${icon("list",13,2.2)} 尚未完成<span class="tk-pending-n">${pending.length} 项</span></div>
+      ${pendRows}
+      ${pending.length>10?`<div style="font-size:11.5px;color:var(--text-tertiary);padding:6px 0 0">还有 ${pending.length-10} 项 · <a style="color:var(--accent);cursor:pointer" data-open="todo">去待办模块</a></div>`:""}
+    </div>` : '';
   return `<div style="background:var(--surface-card);border:1px solid var(--border);border-radius:12px;overflow:hidden">${stat}${list}${more}</div>`;
 }
 function buildHabitRows(){
@@ -1255,6 +1284,7 @@ function openQuickAddMenu(dateStr){
 function wireHome(){
   $("#screen").querySelectorAll("[data-open]").forEach(el=>el.onclick=()=>{ closeDrawer(); go(el.dataset.open); });
   $("#screen").querySelectorAll("[data-date]").forEach(el=>el.onclick=()=>openDayModal(el.dataset.date));
+  $("#screen").querySelectorAll("[data-goto-date]").forEach(el=>el.onclick=e=>{ e.stopPropagation(); const d=el.dataset.gotoDate; if(!d) return; _todoCursor=d; closeDrawer(); go("todo"); });
   $("#screen").querySelectorAll(".js-habit").forEach(el=>el.onclick=e=>{
     e.stopPropagation(); const x=(data.checkin||[]).find(i=>i.id==el.dataset.id); if(!x) return;
     const d=el.dataset.day; x.log=x.log||{}; x.log[d]?delete x.log[d]:x.log[d]=true; persist();
@@ -1402,7 +1432,8 @@ function renderModule(key){
     ${ctrlBar}
     <div style="margin-top:14px">${extra}</div>
     ${sideCal}
-    <div style="margin-top:10px">${bodyHtml}</div>`;
+    <div style="margin-top:10px">${bodyHtml}</div>
+    ${m.type==="todo"?pendingTodoSectionHTML():""}`;
   if(m.type==="pomo"){
     syncPomoTotal(); pomo.remain=pomo.total; pomoUpdate();
     const tg=$("#pomo-toggle"); if(tg) tg.onclick=()=>{ if(!pomo.running) requestNotifPermission(); pomo.running=!pomo.running; pomoUpdate(); };
@@ -1416,7 +1447,7 @@ function renderModule(key){
   if(m.type==="todo"){
     const shift = (delta)=>{
       const d=new Date(_todoCursor); d.setDate(d.getDate()+delta);
-      _todoCursor = d.toISOString().slice(0,10);
+      _todoCursor = ymd(d);
       renderModule(key);
     };
     $("#tc-prev").onclick=()=>shift(-1);
@@ -1620,7 +1651,7 @@ function habitHistoryHTML(){
     const start=new Date(y,0,1), end=new Date(y,11,31);
     const cells=[];
     for(let d=new Date(start); d<=end; d.setDate(d.getDate()+1)){
-      const ds=d.toISOString().slice(0,10);
+      const ds=ymd(d);
       let cnt=0; items.forEach(h=>{ if(h.log&&h.log[ds]) cnt++; });
       const lvl=cnt>=3?3:cnt===2?2:cnt===1?1:0;
       cells.push(`<span class="yc l${lvl} ${ds>t?'future':''}" data-hyear="${ds}" title="${ds} · ${cnt} 项"></span>`);
@@ -1633,14 +1664,44 @@ function habitHistoryHTML(){
     <span style="font-size:11px;color:var(--text-tertiary)">最长连续 ${best} 天</span>${tabs}</div>${body}</div>`;
 }
 
-function recHTML(m,x){
+/* 尚未完成的待办（全部日期）：逾期在前，同日期按优先级 */
+function pendingTodos(){
+  const rank={P0:0,P1:1,P2:2};
+  return (data.todo||[]).filter(x=>!x.done).sort((a,b)=>{
+    const da=a.dueDate||"9999-12-31", db=b.dueDate||"9999-12-31";
+    if(da!==db) return da<db?-1:1;
+    return (rank[a.priority]??3)-(rank[b.priority]??3);
+  });
+}
+/* 待办日期徽标：逾期 / 今天 / 明天 / 具体日期 */
+function dueBadge(due){
+  if(!due) return {txt:"无日期", color:"var(--text-tertiary)"};
+  const n=daysLeft(due);
+  if(n<0) return {txt:`逾期 ${-n} 天`, color:"var(--danger)"};
+  if(n===0) return {txt:"今天", color:"var(--accent)"};
+  if(n===1) return {txt:"明天", color:"var(--module-3)"};
+  return {txt:`${+due.slice(5,7)}月${+due.slice(8,10)}日`, color:"var(--text-secondary)"};
+}
+/* 模块页里的「尚未完成」区块 */
+function pendingTodoSectionHTML(){
+  const list=pendingTodos();
+  const head=`<div style="display:flex;align-items:center;gap:8px;margin:18px 0 8px;font-size:13px;font-weight:700">尚未完成 · 全部日期<span style="margin-left:auto;font-size:12px;font-weight:600;color:var(--text-secondary)">${list.length} 项</span></div>`;
+  if(!list.length) return head+`<div style="padding:24px;text-align:center;color:var(--text-secondary);font-size:12.5px;background:var(--surface-card);border:1px solid var(--border);border-radius:12px">所有待办都已完成 🎉</div>`;
+  const m=modOf("todo");
+  return head+`<div class="rec-grid">${list.map(x=>recHTML(m,x,{due:true})).join("")}</div>`;
+}
+function recHTML(m,x,opt){
   const pin=`<button class="pin-btn js-pin" data-id="${x.id}" style="position:absolute;top:8px;right:40px;width:28px;height:28px;border:none;background:transparent;color:${x.pinned?'var(--module-3)':'var(--text-tertiary)'};cursor:pointer;border-radius:8px;display:grid;place-items:center;opacity:${x.pinned?1:0};transition:opacity .15s">${icon("star",14,x.pinned?2.4:1.7)}</button>`;
   const del=`<button class="del js-del" data-id="${x.id}">${icon("trash",15)}</button>`;
   const chkMark=icon("check",14,2.4);
 
   if(m.type==="todo"){ const p=(m.priorities||[]).find(p=>p.key===x.priority);
     const t=today(); const isPast=x.dueDate && x.dueDate<t && !x.done;
-    const dueDateBadge = x.dueDate ? `<span class="badge" style="background:${x.dueDate===t?'var(--surface-nested)':'var(--danger)'};color:${x.dueDate===t?'var(--text-secondary)':'#fff'}">${x.dueDate===t?'今天':x.dueDate}</span>` : '';
+    const dueDateBadge = x.dueDate
+      ? ((opt&&opt.due)
+          ? `<span class="badge" data-goto-date="${x.dueDate}" style="background:var(--surface-nested);color:${dueBadge(x.dueDate).color};cursor:pointer">${dueBadge(x.dueDate).txt}</span>`
+          : `<span class="badge" style="background:${x.dueDate===t?'var(--surface-nested)':'var(--danger)'};color:${x.dueDate===t?'var(--text-secondary)':'#fff'}">${x.dueDate===t?'今天':x.dueDate}</span>`)
+      : '';
     return `<div class="rec">${pin}${del}<div class="top"><div class="chk js-chk ${x.done?'on':''}" data-id="${x.id}" style="margin-top:2px">${chkMark}</div>
       <div class="body" data-edit="${x.id}"><div class="rname ${x.done?'done':''}" style="${isPast?'color:var(--danger)':''}">${esc(x.title)}</div>
       <div class="rmeta">${p?`<span class="badge" style="background:${p.color};color:${p.text}"><span class="dot"></span>${p.label}</span>`:''}${dueDateBadge}</div>
@@ -1671,6 +1732,7 @@ function recHTML(m,x){
 }
 
 function wireModule(key){ const m=modOf(key);
+  $("#screen").querySelectorAll("[data-goto-date]").forEach(el=>el.onclick=e=>{ e.stopPropagation(); const d=el.dataset.gotoDate; if(!d) return; _todoCursor=d; renderModule(key); });
   $("#screen").querySelectorAll("[data-date]").forEach(el=>el.onclick=()=>openDayModal(el.dataset.date));
   if($("#budget-cap")){
     $("#budget-cap").onchange = e => { const v = Math.max(0, +e.target.value || 0); const b = getBudget(); b.cap = v; store.save(); persist(); };
@@ -1753,10 +1815,10 @@ function openEditor(key,item){
     if(m.type==="todo"){ d.priority=seg("#f-prio")||d.priority; d.dueDate=val("#f-date")||isoToday(); d.note=(val("#f-note")||"").trim(); }
     else if(m.type==="finance"){
       d.type=seg("#f-ftype")||"expense"; d.amount=Math.max(0,+val("#f-amt")||0);
-      d.category=seg("#f-cat")||allCategories()[0]||"其他"; d.date=val("#f-date");
+      d.category=seg("#f-cat")||allCategories()[0]||"其他"; d.date=val("#f-date")||isoToday();
       if(d.category && !allCategories().includes(d.category)) data.__ledgerCats=[...new Set([...(data.__ledgerCats||[]), d.category])];
     }
-    else if(m.type==="ddl"){ d.dueDate=val("#f-date"); d.priority=seg("#f-prio")||d.priority; d.note=(val("#f-note")||"").trim(); }
+    else if(m.type==="ddl"){ d.dueDate=val("#f-date")||isoToday(); d.priority=seg("#f-prio")||d.priority; d.note=(val("#f-note")||"").trim(); }
     if(!editing) (data[key]=data[key]||[]).unshift(d);
     persist(); close();
   };
